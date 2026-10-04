@@ -5,11 +5,11 @@ build-backend = "hatchling.build"
 [project]
 name = "cat-cog"
 dynamic = ["version"]
-description = "Cognitive assessment and visual scoring powered by LLMs"
+description = "Cognitive assessment and visual scoring powered by LLMs and fine-tuned vision models"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "GPL-3.0-or-later"
-keywords = ["llm", "cognitive assessment", "CERAD", "drawing scoring", "neuropsychological testing"]
+keywords = ["llm", "cognitive assessment", "CERAD", "drawing scoring", "pentagon copy", "neuropsychological testing"]
 authors = [
   { name = "Chris Soria", email = "chrissoria@berkeley.edu" },
 ]
@@ -25,6 +25,17 @@ classifiers = [
 dependencies = [
   "cat-stack>=1.6.3",
   "pandas",
+]
+
+[project.optional-dependencies]
+# Local vision models (pentagon_score). Not needed for the LLM-based scorers.
+vision = [
+  "torch>=2.0",
+  "transformers>=4.40",
+  "safetensors>=0.4",
+  "huggingface_hub>=0.20",
+  "pillow>=9.1",
+  "numpy",
 ]
 
 [project.urls]

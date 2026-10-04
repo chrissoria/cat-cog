@@ -5,6 +5,27 @@ All notable changes to cat-cog will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - Unreleased
+
+### Added
+- **`pentagon_score()`**: scores photographs of the overlapping-pentagons copy
+  item with PentagonScore v2.0, a fine-tuned DINOv2 model with six binary heads.
+  Returns a 0/1 `score`, the two criteria it is built from, a `pass_probability`
+  for ordering a review queue, and the per-check points. Runs locally; no LLM
+  or API key.
+- **`vision` optional extra** (`pip install "cat-cog[vision]"`): torch,
+  transformers, safetensors, huggingface_hub, pillow and numpy. The LLM-based
+  scorers do not need it.
+- Weights are downloaded from the Hugging Face Hub (`CatLLM/pentagon-score`,
+  private for now) or loaded from a folder with `local_dir=`.
+
+## [0.2.1]
+
+### Changed
+- Bumped the `cat-stack` floor to 1.6.3.
+
+---
+
 ## [0.2.0] - 2026-05-11
 
 ### Changed

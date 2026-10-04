@@ -4,7 +4,9 @@
 
 from .__about__ import __version__
 from .cerad import cerad_drawn_score
+from .pentagon import pentagon_score
 
 __all__ = [
     "cerad_drawn_score",
+    "pentagon_score",
 ]
