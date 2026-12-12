@@ -7,7 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - Unreleased
 
+### Changed
+- **`cerad_drawn_score()` now scores with the CADAS rubrics** (the checks and rules the fine-tuned
+  CircleScore, PentagonScore and the diamond/rectangles/cube label guides use): rubric-exact yes/no checks,
+  dependency gating, and the manual's points (circle 0-2, diamond 0-3, rectangles 0-2, cube 0-4).
+  Output columns changed: `score`, `score_max`, `<point>_point`, `<check>`, `<check>_earned`.
+  The old categories had rectangles scored on overlap/resemblance only (the four-sides point was ignored)
+  and diamond/cube points that did not follow the manual. `rubric="legacy"` keeps the old behaviour.
+
 ### Added
+- `shape="pentagons"` in `cerad_drawn_score()`: the overlapping-pentagons item scored by an API model on the
+  0-2 scale of `machine_pent_012`, plus `score_binary` (the form's single point).
+- `section=` ('copy'/'recall') and `context=` for photos showing both sections or needing extra instructions.
+- `cube_strict=` (traditional vs feature-based cube scoring).
+- `score_checks()` and `RUBRICS` exported, so the rules can be applied to labels from any source.
+- `api_key` is optional: `model_source="claude-agent"` (Claude login) or `"codex-agent"` (ChatGPT login) run
+  through cat-claws without a key, like catstack's other classify functions.
+- Validated on CADAS photos (README table): rectangles 90% exact vs truth labels (held out), pentagons 73% (same
+  as PentagonScore), circle 72% vs Chris's labels (held out; CircleScore 84.6%); diamond and cube only checked against interviewer scores.
 - **`pentagon_score()`**: scores photographs of the overlapping-pentagons copy
   item with PentagonScore v2.0, a fine-tuned DINOv2 model with six binary heads.
   Returns a 0/1 `score`, the two criteria it is built from, a `pass_probability`

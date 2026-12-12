@@ -1,27 +1,261 @@
-# CERAD Constructional Praxis scoring function
-# Scores drawings of shapes (circles, diamonds, rectangles, cubes) using catstack.classify()
+# SPDX-FileCopyrightText: 2025-present Christopher Soria <chrissoria@berkeley.edu>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# CERAD constructional praxis and overlapping-pentagons scoring with API vision models
 
 """
-This function wraps catstack.classify() to implement CERAD Constructional Praxis test scoring.
-It defines shape-specific categories, calls classify() for the LLM classification,
-then applies algorithmic scoring rules to convert binary classifications into CERAD scores.
+Scores photographs of hand-drawn figures by asking a vision model (through
+catstack.classify) a fixed set of yes/no checks per figure, then applying the
+scoring rules to the checks. The checks and rules are the ones the CADAS
+fine-tuned models were trained on (CircleScore, PentagonScore, and the diamond,
+rectangles and cube label guides), so an API model and a trained model produce the
+same columns on the same scale.
 
-Supported shapes:
-- circle: max score 2
-- diamond: max score 3
-- rectangles (overlapping): max score 2
-- cube: max score 4
+Figures and scales:
+
+- circle      0-2   +1 closed (gap no wider than 1/8"), +1 circular
+- diamond     0-3   +1 four sides, +1 closed, +1 sides about equal
+- rectangles  0-2   +1 two shapes and both four-sided, +1 overlap like the original
+- cube        0-4   +1 three-dimensional, +1 front face, +1 internal lines, +1 opposite sides parallel
+- pentagons   0-2   +1 two shapes and both five-sided, +1 the shapes overlap and the crossing is
+                    four-sided; `score_binary` = 1 only at 2 (the form's single point)
+
+A check is earned only when the model says yes AND the checks it depends on were
+earned (nothing without a drawing; no sides, overlap or crossing without two shapes).
+`rubric="legacy"` runs the pre-0.3 categories and scoring unchanged.
 """
 
-__all__ = ["cerad_drawn_score"]
+__all__ = ["cerad_drawn_score", "score_checks", "RUBRICS"]
 
 import catstack
+
+_PAGE_CONTEXT = (
+    "This is a photo (or a crop of a photo) of a paper test form from a cognitive assessment. "
+    "The page may also show the PRINTED reference figure (clean, printed lines), other figures, "
+    "writing, or marks showing through from the other side of the paper. Judge ONLY what the "
+    "participant drew by hand for the {figure}. Ignore the printed figure, shadows, folds and "
+    "bleed-through. If the {figure} was drawn more than once, judge the BEST attempt. Shaky or "
+    "faint lines still count."
+)
+
+_RECALL_CONTEXT = (
+    " This is the RECALL (from memory) attempt. If the sheet shows both a copy section and a "
+    "'Memoria' (recall) section, judge only the drawing under 'Memoria'."
+)
+_COPY_CONTEXT = (
+    " This is the COPY attempt. If the sheet shows both a copy section and a 'Memoria' (recall) "
+    "section, judge only the copy section."
+)
+
+# Each rubric: checks (name, question asked of the model), which checks each check depends
+# on, and which checks each point needs. Wording follows the CADAS label guides.
+RUBRICS = {
+    "circle": {
+        "figure": "circle",
+        "checks": [
+            ("drawing_present",
+             "The participant hand-drew a circle or an attempt at a circle (not only the printed "
+             "figure, writing, or a different figure)"),
+            ("closed",
+             "The drawn circle is closed: its ends meet, or any gap is no wider than about 1/8 inch "
+             "(3 mm)"),
+            ("circular",
+             "The drawn circle is circular: round overall, about as tall as it is wide. Shaky or wobbly "
+             "lines still count. It is NOT circular if it is noticeably oval or egg-shaped (one direction "
+             "visibly longer than the other, about 1.2 times or more), teardrop-shaped, flattened on one "
+             "side, or angular like a polygon"),
+        ],
+        "depends": {"closed": ["drawing_present"], "circular": ["drawing_present"]},
+        "points": {"closed": ["closed"], "circular": ["circular"]},
+    },
+    "diamond": {
+        "figure": "diamond",
+        "checks": [
+            ("drawing_present",
+             "The participant hand-drew a diamond or an attempt at a diamond (not only the printed "
+             "figure, writing, or a different figure)"),
+            ("four_sides",
+             "The drawn diamond has four sides: four straight-ish sides meeting at four corners"),
+            ("closed",
+             "The drawn diamond is closed: all corners meet, with no gap wider than about 1/8 inch "
+             "(3 mm) where lines should join (judge this even if it does not have four sides)"),
+            ("equal_sides",
+             "The drawn diamond's sides are about the same length, like a rhombus rather than a kite "
+             "or a long thin shape; orientation and height-to-width ratio do not matter (judge this "
+             "even if it does not have four sides)"),
+        ],
+        "depends": {"four_sides": ["drawing_present"], "closed": ["drawing_present"],
+                    "equal_sides": ["drawing_present"]},
+        "points": {"four_sides": ["four_sides"], "closed": ["closed"], "equal_sides": ["equal_sides"]},
+    },
+    "rectangles": {
+        "figure": "two overlapping rectangles",
+        "checks": [
+            ("drawing_present",
+             "The participant hand-drew the overlapping rectangles or an attempt at them (not only "
+             "the printed figure, writing, or a different figure)"),
+            ("two_shapes",
+             "Two four-cornered outlines can each be traced as a closed loop of their own. Lines that "
+             "pass through the other shape are fine (in the correct figure each rectangle's sides "
+             "continue through the other), and so are shapes side by side, apart, or one drawn inside "
+             "the other. Answer NO only if a shape's outline is incomplete because its lines stop at the "
+             "other shape (drawn 'behind' it, so only tabs stick out), if a shape has no edges of its own "
+             "on two sides (for example two lines inside a box that end exactly on the box's top and "
+             "bottom edges), if the figure is drawn as a set of small boxes sharing lines rather than two "
+             "rectangles, or if the lines are so tangled that two loops cannot be traced"),
+            ("four_sides_narrow",
+             "The narrow shape (the one with the smaller width left to right; if the widths look "
+             "equal, the left one) is a complete four-sided shape: four roughly straight sides and four "
+             "corners (NOT if a side comes to a point, bulges into a curve, or adds a fifth side)"),
+            ("four_sides_wide",
+             "The wide shape (the one with the larger width left to right) is a complete four-sided "
+             "shape: four roughly straight sides and four corners (NOT if a side comes to a point, bulges "
+             "into a curve, or adds a fifth side)"),
+            ("overlap_like_original",
+             "The two shapes cross like the printed figure: the narrow one sticks out past the wide one at "
+             "BOTH the top AND the bottom, and the wide one sticks out past the narrow one at BOTH the left "
+             "AND the right, leaving a four-sided overlap in the middle. Answer NO if the narrow one sticks "
+             "out at only one end (or stops at the wide one's edge), if the shapes touch side by side, if "
+             "one is inside the other, or if they overlap only at a corner or along one side"),
+        ],
+        "depends": {"two_shapes": ["drawing_present"], "four_sides_narrow": ["two_shapes"],
+                    "four_sides_wide": ["two_shapes"], "overlap_like_original": ["two_shapes"]},
+        "points": {"four_sides": ["two_shapes", "four_sides_narrow", "four_sides_wide"],
+                   "overlap": ["overlap_like_original"]},
+    },
+    "cube": {
+        "figure": "cube",
+        "checks": [
+            ("drawing_present",
+             "The participant hand-drew a cube or an attempt at a cube (not only the printed figure, "
+             "writing, or a different figure)"),
+            ("three_dimensional",
+             "The drawing is three-dimensional: it shows depth and volume, with at least one corner "
+             "where three edges meet at angles suggesting depth (NOT a flat square, hexagon, or two "
+             "overlapping squares with no depth cues)"),
+            ("front_correct",
+             "The drawing has a recognizable square or rectangular front face with roughly parallel "
+             "opposite sides"),
+            ("connecting_lines",
+             "The drawing has exactly the three internal connecting lines that join corresponding "
+             "corners of the front and back faces to create depth, all present, correctly placed, and "
+             "with no extra lines"),
+            ("parallel_sides",
+             "The cube's opposite edges are parallel or nearly so (within about 10 degrees): top and "
+             "bottom, left and right, and the front-to-back depth edges (a flat drawing does not "
+             "qualify, because it has no depth edges)"),
+        ],
+        "depends": {"three_dimensional": ["drawing_present"], "front_correct": ["drawing_present"],
+                    "connecting_lines": ["drawing_present"],
+                    "parallel_sides": ["drawing_present", "three_dimensional"]},
+        "points": {"three_dimensional": ["three_dimensional"], "front_correct": ["front_correct"],
+                   "connecting_lines": ["connecting_lines"], "parallel_sides": ["parallel_sides"]},
+    },
+    "pentagons": {
+        "figure": "two overlapping pentagons",
+        "checks": [
+            ("drawing_present",
+             "The participant hand-drew the overlapping pentagons or an attempt at them (the printed "
+             "figure alone is not a drawing)"),
+            ("two_shapes", "The drawing has two recognizable shapes"),
+            ("overlapping",
+             "The two shapes' outlines cross each other (touching is not overlapping)"),
+            ("five_sides_left",
+             "The left shape has five sides (count literally: an irregular or lopsided five-sided "
+             "shape counts; a wobble from a shaky hand is not an extra side; resolve an ambiguous mark "
+             "in the participant's favor)"),
+            ("five_sides_right",
+             "The right shape has five sides (count literally: an irregular or lopsided five-sided "
+             "shape counts; a wobble from a shaky hand is not an extra side; resolve an ambiguous mark "
+             "in the participant's favor)"),
+            ("center_four",
+             "The region where the two shapes cross is four-sided"),
+        ],
+        "depends": {"two_shapes": ["drawing_present"], "overlapping": ["two_shapes"],
+                    "five_sides_left": ["two_shapes"], "five_sides_right": ["two_shapes"],
+                    "center_four": ["overlapping"]},
+        "points": {"five_sides": ["two_shapes", "five_sides_left", "five_sides_right"],
+                   "crossing": ["overlapping", "center_four"]},
+    },
+}
+
+_ALIASES = {
+    "overlapping rectangles": "rectangles", "rectangle": "rectangles",
+    "pentagon": "pentagons", "overlapping pentagons": "pentagons",
+}
+
+
+def _resolve_shape(shape):
+    key = shape.strip().lower()
+    key = _ALIASES.get(key, key)
+    if key not in RUBRICS:
+        raise ValueError(f"Invalid shape '{shape}'. Choose from {sorted(RUBRICS)}.")
+    return key
+
+
+def _describe(rubric, section, context):
+    text = _PAGE_CONTEXT.format(figure=rubric["figure"])
+    if section is not None:
+        section = section.strip().lower()
+        if section in ("recall", "memory", "memoria"):
+            text += _RECALL_CONTEXT
+        elif section == "copy":
+            text += _COPY_CONTEXT
+        else:
+            raise ValueError("section must be 'copy', 'recall' or None.")
+    if context:
+        text += " " + context.strip()
+    return text
+
+
+def score_checks(result_df, shape, cube_strict=True):
+    """Apply a figure's scoring rules to a frame whose check columns hold 0/1 answers.
+
+    Adds `<check>_earned` (the answer, gated on the checks it depends on), `<point>_point`,
+    `score` and `score_max`; for pentagons also `score_binary`. Exposed so the rules can be
+    applied to labels from any source (a trained model, a human sheet) as well as an API model.
+    """
+    import pandas as pd
+
+    rubric = RUBRICS[_resolve_shape(shape)]
+    names = [name for name, _ in rubric["checks"]]
+    depends = dict(rubric["depends"])
+    if rubric is RUBRICS["cube"] and cube_strict:
+        # Traditional scoring: no three-dimensional figure, no points for the cube's features.
+        for check in ("front_correct", "connecting_lines"):
+            depends[check] = depends[check] + ["three_dimensional"]
+
+    answered = {}
+    for name in names:
+        answered[name] = pd.to_numeric(result_df[name], errors="coerce").fillna(0).clip(0, 1).astype(bool)
+
+    earned = {}
+    for name in names:  # checks are listed so that prerequisites come first
+        ok = answered[name]
+        for prerequisite in depends.get(name, []):
+            ok = ok & earned[prerequisite]
+        earned[name] = ok
+        result_df[f"{name}_earned"] = ok.astype(int)
+
+    score = 0
+    for point, needed in rubric["points"].items():
+        got = earned[needed[0]]
+        for name in needed[1:]:
+            got = got & earned[name]
+        result_df[f"{point}_point"] = got.astype(int)
+        score = score + got.astype(int)
+    result_df["score"] = score
+    result_df["score_max"] = len(rubric["points"])
+    if rubric is RUBRICS["pentagons"]:
+        result_df["score_binary"] = (result_df["score"] == 2).astype(int)
+    return result_df
 
 
 def cerad_drawn_score(
     shape,
     image_input,
-    api_key,
+    api_key=None,
     user_model="gpt-4o",
     creativity=None,
     safety=False,
@@ -29,224 +263,109 @@ def cerad_drawn_score(
     filename=None,
     save_directory=None,
     model_source="auto",
+    section=None,
+    context=None,
+    cube_strict=True,
+    rubric="cadas",
     **kwargs,
 ):
     """
-    Score CERAD Constructional Praxis drawings using LLM image classification.
+    Score hand-drawn CERAD praxis figures and overlapping pentagons with an API vision model.
 
-    Delegates to catstack.classify() for the LLM call, then applies CERAD
-    scoring rules to convert binary classifications into numeric scores.
+    The model answers a fixed set of yes/no checks per figure (the checks the CADAS trained
+    models use); the scoring rules then turn the checks into the item's points. See RUBRICS
+    for every check's wording, which checks it depends on, and which checks each point needs.
 
     Args:
-        shape (str): Shape to score - 'circle', 'diamond', 'rectangles', or 'cube'
-        image_input: Directory path or list of image file paths
-        api_key (str): API key for the model provider
-        user_model (str): Model to use (default: gpt-4o)
-        creativity (float): Temperature setting (None uses model default)
+        shape (str): 'circle', 'diamond', 'rectangles', 'cube' or 'pentagons'
+        image_input: Directory path, or list of image file paths (full photos or crops)
+        api_key (str): API key for the model provider. Not needed for the subscription
+            backends: model_source='claude-agent' (Claude login) or 'codex-agent' (ChatGPT
+            login), which run through cat-claws (`pip install "cat-stack[agent]"`)
+        user_model (str): Model to use (default: gpt-4o; e.g. 'claude-sonnet-5-5' with
+            model_source='claude-agent')
+        creativity (float): Temperature (None uses the model default)
         safety (bool): If True, saves progress after each image
-        chain_of_thought (bool): If True, uses step-by-step reasoning
-        filename (str): Output filename for CSV
-        save_directory (str): Directory to save results
-        model_source (str): Provider - 'auto', 'openai', 'anthropic', 'google', 'mistral'
-        **kwargs: Additional arguments passed through to catstack.classify()
-            (e.g., batch_mode, models, max_retries, embeddings, etc.)
+        chain_of_thought (bool): If True, the model reasons step by step before answering
+        filename (str): Output CSV filename
+        save_directory (str): Directory for the CSV
+        model_source (str): 'auto', 'openai', 'anthropic', 'google', 'mistral',
+            'claude-agent', 'codex-agent', ...
+        section (str): 'copy', 'recall' or None. Use it for sheets that show both the copy and
+            the 'Memoria' section, so the model judges the right one
+        context (str): Extra instructions appended to the image description
+        cube_strict (bool): Cube only. True (traditional): the front-face and internal-lines
+            points need a three-dimensional figure. False: they are judged on any attempt.
+            The parallel-sides point always needs a three-dimensional figure
+        rubric (str): 'cadas' (default) or 'legacy' (the pre-0.3 categories and scoring)
+        **kwargs: Passed to catstack.classify() (e.g. models=[...] with consensus_threshold
+            for several models voting, batch_mode, max_retries)
 
     Returns:
-        pd.DataFrame: Results with binary category columns and computed 'score' column
+        pd.DataFrame: One row per image: 'image_file', 'score', 'score_max', one
+        '<point>_point' column per point, each check's model answer ('<check>') and its gated
+        value ('<check>_earned'); pentagons also 'score_binary'. Images the model could not
+        process get no score.
     """
-    import pandas as pd
+    if rubric == "legacy":
+        from .cerad_legacy import cerad_drawn_score_legacy
+        return cerad_drawn_score_legacy(
+            shape, image_input, api_key, user_model=user_model, creativity=creativity,
+            safety=safety, chain_of_thought=chain_of_thought, filename=filename,
+            save_directory=save_directory, model_source=model_source, **kwargs)
+    if rubric != "cadas":
+        raise ValueError("rubric must be 'cadas' or 'legacy'.")
+
+    import os
     from pathlib import Path
 
-    shape = shape.lower()
-    shape = "rectangles" if shape == "overlapping rectangles" else shape
+    import pandas as pd
 
-    # Define shape-specific categories
-    if shape == "circle":
-        categories = [
-            "The image contains a drawing that clearly represents a circle",
-            "The image does NOT contain any drawing that resembles a circle",
-            "The image contains a drawing that resembles a circle",
-            "The circle is closed",
-            "The circle is almost closed",
-            "The circle is circular",
-            "The circle is almost circular",
-            "None of the above descriptions apply"
-        ]
-        image_description = "A hand-drawn circle for CERAD Constructional Praxis assessment"
+    key = _resolve_shape(shape)
+    spec = RUBRICS[key]
+    names = [name for name, _ in spec["checks"]]
 
-    elif shape == "diamond":
-        categories = [
-            "The image contains a drawing that clearly represents a diamond shape",
-            "It has a drawing of a square",
-            "A drawn shape DOES NOT resemble a diamond",
-            "A drawn shape resembles a diamond",
-            "The drawn shape has 4 sides",
-            "The drawn shape sides are about equal",
-            "If a diamond is drawn it's more elaborate than a simple diamond (such as overlapping diamonds or a diamond with an extras lines inside)",
-            "None of the above descriptions apply"
-        ]
-        image_description = "A hand-drawn diamond shape for CERAD Constructional Praxis assessment"
-
-    elif shape == "rectangles":
-        categories = [
-            "The image contains a drawing that clearly represents overlapping rectangles",
-            "The image does NOT contain any drawing that resembles overlapping rectangles",
-            "The image contains a drawing that resembles overlapping rectangles",
-            "If rectangle 1 is present and it has 4 sides",
-            "If rectangle 2 is present and it has 4 sides",
-            "The drawn rectangles are overlapping",
-            "The drawn rectangles overlap to form a longer vertical rectangle with top and bottom sticking out",
-            "None of the above descriptions apply"
-        ]
-        image_description = "Hand-drawn overlapping rectangles for CERAD Constructional Praxis assessment"
-
-    elif shape == "cube":
-        categories = [
-            "The image contains a drawing that clearly represents a cube (3D box shape)",
-            "The image does NOT contain any drawing that resembles a cube or 3D box",
-            "The image contains a WELL-DRAWN recognizable cube with proper 3D perspective",
-            "If a cube is present: the front face appears as a square or diamond shape",
-            "If a cube is present: internal/hidden edges are visible (showing 3D depth, not just an outline)",
-            "If a cube is present: the front and back faces appear parallel to each other",
-            "The image contains only a 2D square (flat shape, no 3D appearance)",
-            "None of the above descriptions apply"
-        ]
-        image_description = "A hand-drawn cube for CERAD Constructional Praxis assessment"
-
-    else:
-        raise ValueError("Invalid shape! Choose from 'circle', 'diamond', 'rectangles', or 'cube'.")
-
-    # Call catstack.classify() to get binary classifications
-    # CERAD categories are self-contained — disable "Other" auto-add and verbosity checks
+    # The intermediate catstack file (safety mode) is kept apart from the final CSV.
     result_df = catstack.classify(
         input_data=image_input,
         input_type="image",
-        description=image_description,
-        categories=categories,
+        description=_describe(spec, section, context),
+        categories=[question for _, question in spec["checks"]],
         api_key=api_key,
         user_model=user_model,
         creativity=creativity,
         safety=safety,
         chain_of_thought=chain_of_thought,
-        filename=filename,
+        filename=f"raw_{filename}" if (filename and safety) else None,
         save_directory=save_directory,
         model_source=model_source,
         add_other=False,
         check_verbosity=False,
         **kwargs,
     )
+    result_df = result_df.rename(columns={f"category_{i + 1}": name for i, name in enumerate(names)})
+    missing = [name for name in names if name not in result_df.columns]
+    if missing:
+        raise RuntimeError(f"catstack.classify() returned no column for: {missing}")
 
-    # Rename category columns to meaningful names based on shape
-    if shape == "circle":
-        column_mapping = {
-            "category_1": "drawing_present",
-            "category_2": "not_similar",
-            "category_3": "similar",
-            "category_4": "cir_closed",
-            "category_5": "cir_almost_closed",
-            "category_6": "cir_round",
-            "category_7": "cir_almost_round",
-            "category_8": "none"
-        }
-        result_df = result_df.rename(columns=column_mapping)
+    result_df = score_checks(result_df, key, cube_strict=cube_strict)
 
-        # Calculate score
-        result_df['score'] = (
-            result_df['cir_almost_closed'].fillna(0) +
-            result_df['cir_closed'].fillna(0) +
-            result_df['cir_round'].fillna(0) +
-            result_df['cir_almost_round'].fillna(0)
-        )
-        result_df.loc[result_df['none'] == 1, 'score'] = 0
-        result_df.loc[(result_df['drawing_present'] == 0) & (result_df['score'] == 0), 'score'] = 0
-        result_df.loc[result_df['score'] > 2, 'score'] = 2
+    point_columns = [f"{point}_point" for point in spec["points"]]
+    integer_columns = ["score"] + point_columns + (["score_binary"] if key == "pentagons" else [])
+    result_df[integer_columns] = result_df[integer_columns].astype("Int64")
+    if "processing_status" in result_df.columns:
+        failed = result_df["processing_status"].astype(str).str.startswith("error")
+        result_df.loc[failed, integer_columns] = pd.NA
 
-    elif shape == "diamond":
-        column_mapping = {
-            "category_1": "drawing_present",
-            "category_2": "diamond_square",
-            "category_3": "not_similar",
-            "category_4": "similar",
-            "category_5": "diamond_4_sides",
-            "category_6": "diamond_equal_sides",
-            "category_7": "complex_diamond",
-            "category_8": "none"
-        }
-        result_df = result_df.rename(columns=column_mapping)
+    image_col = next((c for c in ("image_input", "input_data") if c in result_df.columns), None)
+    if image_col is not None:
+        result_df["image_file"] = result_df[image_col].apply(lambda x: Path(x).name if pd.notna(x) else None)
 
-        # Fix cases where model outputs 4 instead of 1
-        result_df.loc[result_df['diamond_4_sides'] > 1, 'diamond_4_sides'] = 1
+    lead = ["image_file", "score", "score_max"] + (["score_binary"] if key == "pentagons" else []) + point_columns
+    result_df = result_df[[c for c in lead if c in result_df.columns]
+                          + [c for c in result_df.columns if c not in lead]]
 
-        result_df['score'] = (
-            result_df['diamond_4_sides'].fillna(0) +
-            result_df['diamond_equal_sides'].fillna(0) +
-            result_df['similar'].fillna(0) +
-            result_df['diamond_square'].fillna(0)
-        )
-        result_df.loc[result_df['none'] == 1, 'score'] = 0
-        result_df.loc[result_df['score'] > 3, 'score'] = 3
-
-    elif shape == "rectangles":
-        column_mapping = {
-            "category_1": "drawing_present",
-            "category_2": "not_similar",
-            "category_3": "similar",
-            "category_4": "r1_4_sides",
-            "category_5": "r2_4_sides",
-            "category_6": "rectangles_overlap",
-            "category_7": "rectangles_cross",
-            "category_8": "none"
-        }
-        result_df = result_df.rename(columns=column_mapping)
-
-        result_df['score'] = (
-            result_df['rectangles_overlap'].fillna(0) +
-            result_df['similar'].fillna(0) +
-            result_df['rectangles_cross'].fillna(0)
-        )
-        result_df.loc[result_df['none'] == 1, 'score'] = 0
-        result_df.loc[result_df['score'] > 2, 'score'] = 2
-
-    elif shape == "cube":
-        column_mapping = {
-            "category_1": "drawing_present",
-            "category_2": "not_similar",
-            "category_3": "similar",
-            "category_4": "cube_front_face",
-            "category_5": "cube_internal_lines",
-            "category_6": "cube_opposite_sides",
-            "category_7": "square_only",
-            "category_8": "none"
-        }
-        result_df = result_df.rename(columns=column_mapping)
-
-        result_df['score'] = (
-            result_df['cube_front_face'].fillna(0) +
-            result_df['cube_internal_lines'].fillna(0) +
-            result_df['cube_opposite_sides'].fillna(0) +
-            result_df['similar'].fillna(0)
-        )
-        result_df.loc[result_df['similar'] == 1, 'score'] = result_df['score'] + 1
-        result_df.loc[result_df['none'] == 1, 'score'] = 0
-        result_df.loc[(result_df['drawing_present'] == 0) & (result_df['score'] == 0), 'score'] = 0
-        result_df.loc[(result_df['not_similar'] == 1) & (result_df['score'] == 0), 'score'] = 0
-        result_df.loc[result_df['score'] > 4, 'score'] = 4
-
-    # Convert score to integer
-    result_df['score'] = result_df['score'].astype('Int64')
-
-    # Add image filename column
-    image_col = 'image_input' if 'image_input' in result_df.columns else 'input_data'
-    result_df['image_file'] = result_df[image_col].apply(lambda x: Path(x).name if pd.notna(x) else None)
-
-    # Handle processing errors - set score to NA
-    if 'processing_status' in result_df.columns:
-        result_df.loc[result_df['processing_status'] == 'error', 'score'] = pd.NA
-
-    # Save final results if filename provided
     if filename:
-        import os
         save_path = os.path.join(save_directory, filename) if save_directory else filename
         result_df.to_csv(save_path, index=False)
-
     return result_df

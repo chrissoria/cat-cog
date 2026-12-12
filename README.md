@@ -18,31 +18,61 @@ To use the local vision models (`pentagon_score`), install the optional extra:
 pip install "cat-cog[vision]"
 ```
 
-## CERAD Constructional Praxis Scoring
+## CERAD Constructional Praxis and Pentagon Scoring (API models)
 
-Score hand-drawn shapes (circle, diamond, overlapping rectangles, cube) using LLM vision models. The function sends images to the LLM, classifies drawing features, then applies CERAD scoring rules.
+Score hand-drawn figures (circle, diamond, overlapping rectangles, cube, overlapping pentagons) with an
+API vision model. The model answers a fixed set of yes/no checks per figure; the scoring rules then turn the
+checks into the item's points. The checks and rules are the ones the CADAS fine-tuned models were trained on,
+so an API model and a trained model give the same columns on the same scale.
 
 ```python
 from catcog import cerad_drawn_score
 
-# Score circle drawings (max score: 2)
 results = cerad_drawn_score(
-    shape="circle",
-    image_input="./circle_drawings/",
+    shape="rectangles",
+    image_input="./rectangle_photos/",   # full photos or crops
     api_key=OPENAI_KEY,
     user_model="gpt-4o",
+    section="recall",                    # optional: 'copy' or 'recall' for sheets showing both
 )
-print(results[["image_file", "score"]])
+print(results[["image_file", "score", "four_sides_point", "overlap_point"]])
 ```
 
-### Supported shapes
+### Supported figures
 
-| Shape | Max Score | Features Assessed |
-|-------|-----------|-------------------|
-| circle | 2 | Closure, circularity |
-| diamond | 3 | 4 sides, equal sides, resemblance |
-| rectangles | 2 | Overlap, crossing pattern |
-| cube | 4 | Front face, internal lines, parallel faces, 3D quality |
+| Figure | Scale | Points (each check must also pass the checks it depends on) |
+|--------|-------|------|
+| circle | 0-2 | +1 closed (gap no wider than 1/8"), +1 circular (not circular if noticeably oval, about 1.2:1 or more, teardrop, flattened or angular) |
+| diamond | 0-3 | +1 four sides, +1 closed, +1 sides about equal (each judged on its own) |
+| rectangles | 0-2 | +1 two separate shapes and both four-sided, +1 overlap like the original |
+| cube | 0-4 | +1 three-dimensional, +1 front face, +1 three internal lines, +1 opposite sides parallel |
+| pentagons | 0-2 | +1 two shapes and both five-sided, +1 overlapping with a four-sided crossing; `score_binary` = 1 only at 2 |
+
+Rectangles follow a strict reading of "both rectangles have four sides": a shape built from lines borrowed
+from the other, one shape inside the other, a shape drawn behind the other with hidden lines left out, or a
+drawing too messy to pick out two shapes does not earn the point. Cube: `cube_strict=True` (default) gives
+the front-face and internal-lines points only to a three-dimensional figure; `cube_strict=False` judges them
+on any attempt. Parallel sides always need a three-dimensional figure.
+
+Each row has `score`, `score_max`, one `<point>_point` column per point, every check's model answer and its
+gated value (`<check>_earned`). `RUBRICS` holds every check's wording and dependencies; `score_checks()` applies
+the rules to 0/1 labels from any source (a human sheet or a trained model). `rubric="legacy"` runs the pre-0.3
+categories and scoring.
+
+API scores are model judgments, not validated scores: check them against human labels on your own photos
+before using them. CADAS check (2026-12-11, `claude-sonnet-5-5` through a Claude login, `model_source="claude-agent"`,
+on crops):
+
+| Figure | Reference | Exact (within 1) | Trained CADAS model, same reference |
+|---|---|---|---|
+| rectangles | Ty's truth labels, 60 held-out photos | 90% (95%) | no trained model yet |
+| pentagons | Ty's re-scoring sheet, 30 held-out photos | 73% (97%) | 73% (PentagonScore-crop) |
+| circle | Chris's labels, 54 photos not used in tuning | 72% (100%); 74% reweighted to the natural mix | 84.6% on its own held-out set (CircleScore-crop) |
+| diamond | interviewer field scores only, 32 photos | 28% (75%) | none |
+| cube | interviewer field scores only, 25 DR photos | 44% (88%) | none |
+
+The diamond and cube have no careful human labels yet, so their rubrics are not validated; against the
+interviewers the API model is more lenient on the diamond.
 
 ### Using with multiple models
 
