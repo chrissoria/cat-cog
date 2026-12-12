@@ -61,10 +61,12 @@ RUBRICS = {
              "The drawn circle is closed: its ends meet, or any gap is no wider than about 1/8 inch "
              "(3 mm)"),
             ("circular",
-             "The drawn circle is circular: round overall, about as tall as it is wide. Shaky or wobbly "
-             "lines still count. It is NOT circular if it is noticeably oval or egg-shaped (one direction "
-             "visibly longer than the other, about 1.2 times or more), teardrop-shaped, flattened on one "
-             "side, or angular like a polygon"),
+             "The drawn circle is circular: a rounded closed curve that a person would call a circle. "
+             "Be lenient: shaky or wobbly lines, a mild oval or egg shape, slightly flat stretches, and "
+             "a rounded-square look all still count as circular. Answer NO only if the shape is clearly "
+             "elongated (one direction about 1.3 times the other or more, an oval nobody would call a "
+             "circle), teardrop-shaped or pointed at one end, or angular with distinct corners like a "
+             "polygon"),
         ],
         "depends": {"closed": ["drawing_present"], "circular": ["drawing_present"]},
         "points": {"closed": ["closed"], "circular": ["circular"]},
@@ -267,6 +269,10 @@ def cerad_drawn_score(
     context=None,
     cube_strict=True,
     rubric="cadas",
+    crop_fn=None,
+    saturation=False,
+    saturation_passes=None,
+    labels=None,
     **kwargs,
 ):
     """
@@ -276,9 +282,16 @@ def cerad_drawn_score(
     models use); the scoring rules then turn the checks into the item's points. See RUBRICS
     for every check's wording, which checks it depends on, and which checks each point needs.
 
+    Each image is assumed to be a crop of the single figure being scored. Whole photos work, but
+    less accurately: the photo may also hold the printed reference figure, other figures, a whole
+    test sheet or a hand, and every validation number in the README comes from crops. CADAS crops
+    its photos with its own trained croppers, which are not yet public; to crop on the fly with a
+    cropper of your own, pass crop_fn.
+
     Args:
         shape (str): 'circle', 'diamond', 'rectangles', 'cube' or 'pentagons'
-        image_input: Directory path, or list of image file paths (full photos or crops)
+        image_input: Directory path, or list of image file paths. Crops of the single figure
+            are assumed (see above); whole photos are scored less accurately
         api_key (str): API key for the model provider. Not needed for the subscription
             backends: model_source='claude-agent' (Claude login) or 'codex-agent' (ChatGPT
             login), which run through cat-claws (`pip install "cat-stack[agent]"`)
@@ -298,6 +311,10 @@ def cerad_drawn_score(
             points need a three-dimensional figure. False: they are judged on any attempt.
             The parallel-sides point always needs a three-dimensional figure
         rubric (str): 'cadas' (default) or 'legacy' (the pre-0.3 categories and scoring)
+        crop_fn (callable): Optional cropper of your own, run on each image before scoring: takes
+            an image path, returns the path of the cropped image, or None when the image holds no
+            drawing of the figure. Crops are scored; an image with None scores 0 and is not sent
+            to the model. Not available with saturation=True yet
         **kwargs: Passed to catstack.classify() (e.g. models=[...] with consensus_threshold
             for several models voting, batch_mode, max_retries)
 
@@ -305,8 +322,22 @@ def cerad_drawn_score(
         pd.DataFrame: One row per image: 'image_file', 'score', 'score_max', one
         '<point>_point' column per point, each check's model answer ('<check>') and its gated
         value ('<check>_earned'); pentagons also 'score_binary'. Images the model could not
-        process get no score.
+        process get no score. With crop_fn also 'cropped' (1, or 0 = no drawing, scored 0) and
+        'crop_path'.
     """
+    if crop_fn is not None and rubric == "legacy":
+        raise ValueError("crop_fn needs rubric='cadas'.")
+    if saturation and crop_fn is not None:
+        raise ValueError("crop_fn is not available with saturation=True yet; crop first, then score the crops.")
+    if saturation:
+        if rubric != "cadas":
+            raise ValueError("saturation=True needs rubric='cadas'.")
+        from .triage import PASSES, cerad_triage
+        return cerad_triage(
+            shape, image_input, api_key=api_key, user_model=user_model, model_source=model_source,
+            section=section, context=context, cube_strict=cube_strict, labels=labels,
+            passes=tuple(saturation_passes or PASSES), chain_of_thought=chain_of_thought,
+            creativity=creativity, filename=filename, save_directory=save_directory, **kwargs)
     if rubric == "legacy":
         from .cerad_legacy import cerad_drawn_score_legacy
         return cerad_drawn_score_legacy(
@@ -325,24 +356,34 @@ def cerad_drawn_score(
     spec = RUBRICS[key]
     names = [name for name, _ in spec["checks"]]
 
+    # Cropping is preprocessing: the crops go to the model, photos with no drawing are scored 0 below.
+    crops = None
+    if crop_fn is not None:
+        from .crop_hook import apply_crop_fn
+        crops = apply_crop_fn(image_input, crop_fn)
+        image_input = crops.loc[crops["cropped"] == 1, "crop_path"].tolist()
+
     # The intermediate catstack file (safety mode) is kept apart from the final CSV.
-    result_df = catstack.classify(
-        input_data=image_input,
-        input_type="image",
-        description=_describe(spec, section, context),
-        categories=[question for _, question in spec["checks"]],
-        api_key=api_key,
-        user_model=user_model,
-        creativity=creativity,
-        safety=safety,
-        chain_of_thought=chain_of_thought,
-        filename=f"raw_{filename}" if (filename and safety) else None,
-        save_directory=save_directory,
-        model_source=model_source,
-        add_other=False,
-        check_verbosity=False,
-        **kwargs,
-    )
+    if crops is not None and not image_input:
+        result_df = pd.DataFrame(columns=[f"category_{i + 1}" for i in range(len(names))] + ["image_input"])
+    else:
+        result_df = catstack.classify(
+            input_data=image_input,
+            input_type="image",
+            description=_describe(spec, section, context),
+            categories=[question for _, question in spec["checks"]],
+            api_key=api_key,
+            user_model=user_model,
+            creativity=creativity,
+            safety=safety,
+            chain_of_thought=chain_of_thought,
+            filename=f"raw_{filename}" if (filename and safety) else None,
+            save_directory=save_directory,
+            model_source=model_source,
+            add_other=False,
+            check_verbosity=False,
+            **kwargs,
+        )
     result_df = result_df.rename(columns={f"category_{i + 1}": name for i, name in enumerate(names)})
     missing = [name for name in names if name not in result_df.columns]
     if missing:
@@ -361,7 +402,14 @@ def cerad_drawn_score(
     if image_col is not None:
         result_df["image_file"] = result_df[image_col].apply(lambda x: Path(x).name if pd.notna(x) else None)
 
+    if crops is not None:
+        from .crop_hook import merge_crops
+        no_drawing = score_checks(pd.DataFrame({name: [0] for name in names}), key, cube_strict=cube_strict)
+        result_df = merge_crops(result_df, crops, no_drawing.iloc[0].to_dict())
+        result_df[integer_columns] = result_df[integer_columns].astype("Int64")
+
     lead = ["image_file", "score", "score_max"] + (["score_binary"] if key == "pentagons" else []) + point_columns
+    lead += ["cropped"] if crops is not None else []
     result_df = result_df[[c for c in lead if c in result_df.columns]
                           + [c for c in result_df.columns if c not in lead]]
 

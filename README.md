@@ -30,7 +30,7 @@ from catcog import cerad_drawn_score
 
 results = cerad_drawn_score(
     shape="rectangles",
-    image_input="./rectangle_photos/",   # full photos or crops
+    image_input="./rectangle_crops/",    # crops of the figure (see "Crops, not whole photos")
     api_key=OPENAI_KEY,
     user_model="gpt-4o",
     section="recall",                    # optional: 'copy' or 'recall' for sheets showing both
@@ -42,7 +42,7 @@ print(results[["image_file", "score", "four_sides_point", "overlap_point"]])
 
 | Figure | Scale | Points (each check must also pass the checks it depends on) |
 |--------|-------|------|
-| circle | 0-2 | +1 closed (gap no wider than 1/8"), +1 circular (not circular if noticeably oval, about 1.2:1 or more, teardrop, flattened or angular) |
+| circle | 0-2 | +1 closed (gap no wider than 1/8"), +1 circular (lenient: not circular only if clearly elongated, about 1.3:1 or more, teardrop/pointed, or angular with distinct corners) |
 | diamond | 0-3 | +1 four sides, +1 closed, +1 sides about equal (each judged on its own) |
 | rectangles | 0-2 | +1 two separate shapes and both four-sided, +1 overlap like the original |
 | cube | 0-4 | +1 three-dimensional, +1 front face, +1 three internal lines, +1 opposite sides parallel |
@@ -60,19 +60,86 @@ the rules to 0/1 labels from any source (a human sheet or a trained model). `rub
 categories and scoring.
 
 API scores are model judgments, not validated scores: check them against human labels on your own photos
-before using them. CADAS check (2026-12-11, `claude-sonnet-5-5` through a Claude login, `model_source="claude-agent"`,
+before using them. CADAS check (2026-12-11/12, `claude-sonnet-5-5` through a Claude login, `model_source="claude-agent"`,
 on crops):
 
 | Figure | Reference | Exact (within 1) | Trained CADAS model, same reference |
 |---|---|---|---|
 | rectangles | Ty's truth labels, 60 held-out photos | 90% (95%) | no trained model yet |
 | pentagons | Ty's re-scoring sheet, 30 held-out photos | 73% (97%) | 73% (PentagonScore-crop) |
-| circle | Chris's labels, 54 photos not used in tuning | 72% (100%); 74% reweighted to the natural mix | 84.6% on its own held-out set (CircleScore-crop) |
+| circle | Chris's labels revised under the lenient rule, 68 held-out photos (cropped by CircleCrop) | 94.1% (100%); 90.1% on all 274 labelled photos | 94.9% (CircleScore-crop with a 0.80 not-circular cut) |
 | diamond | interviewer field scores only, 32 photos | 28% (75%) | none |
 | cube | interviewer field scores only, 25 DR photos | 44% (88%) | none |
 
 The diamond and cube have no careful human labels yet, so their rubrics are not validated; against the
 interviewers the API model is more lenient on the diamond.
+
+### Crops, not whole photos
+
+Each image is assumed to be a crop of the single figure being scored. Whole photos work, but less accurately:
+a photo may also hold the printed reference figure, the other figures, a whole test sheet or a hand, and every
+validation number above comes from crops. CADAS crops its photos with its own trained croppers (detectors that
+find the participant's drawing and never the printed figure), which are not yet public.
+
+To crop on the fly with a cropper of your own, pass `crop_fn`: a function that takes an image path and returns
+the path of the cropped image, or `None` when the image holds no drawing of the figure. Crops are scored; an
+image with `None` scores 0 and is not sent to the model. The output adds `cropped` (1/0) and `crop_path`.
+
+```python
+def my_cropper(path):
+    ...                       # your detector: save the crop and return its path, or return None
+    return crop_path
+
+results = cerad_drawn_score("circle", "./circle_photos/", api_key=OPENAI_KEY, crop_fn=my_cropper)
+```
+
+### Saturation: find the drawings that need a human
+
+`saturation=True` scores every drawing three times, varying only things that should not change the score, and
+sorts the drawings by whether the passes agree. It needs no labelled set. It is the image version of cat-stack's
+saturation prompting: in that work, one prompt resent leaves most wrong answers unanimous, while varied wording
+and category order split them, and split answers hold most of the errors.
+
+| pass | what varies |
+|---|---|
+| `affirm` | the checks as written, in rubric order |
+| `negate` | each check asked as a failure ("does the drawing FAIL ...?"), in reverse order |
+| `mirror` | the checks as written, in a shuffled order, on the image flipped left to right |
+
+Mirroring changes nothing the rubrics score (shape, closure, sides, crossing; left/right checks are symmetric).
+
+```python
+res = cerad_drawn_score("circle", "./circle_crops/", model_source="claude-agent",
+                        user_model="claude-sonnet-5-5", saturation=True,
+                        labels=my_scores)            # optional: an existing score per file name
+review = res[res.triage == "review"]                 # the passes disagree: look at these
+clear = res[res.triage == "clear"]                   # all passes agree: set aside
+conflicts = res[res.label_conflict == 1]             # clear, but your label says otherwise
+```
+
+Each row has `triage` ('clear' / 'review' / 'error'), `score` (the consensus when clear, else the median pass
+score), `consensus_score`, `score_min` / `score_max`, `review_reason` (which checks the passes split on),
+`<check>_prob` (share of passes answering yes), each pass's score and answers, and with `labels`, `label` and
+`label_conflict`. `saturation_passes=("affirm", "negate", "mirror", "borderline")` adds a pass that offers an
+explicit "borderline" answer per check; it catches more but changes the task, so it is off by default. With
+`save_directory`, each pass is saved as it finishes and reused if the run is interrupted. `cerad_triage()` is
+the same function under its own name.
+
+CADAS check (2026-12-12, circle, 274 labelled crops, `claude-sonnet-5-5`), against Chris's labels before and
+after he reviewed his circularity calls under one written rule (41 of his labels changed):
+
+| passes | sent to review | clear drawings matching the revised labels | of the 41 labels Chris later changed, flagged (review or label conflict) | single-run errors that land in review |
+|---|---|---|---|---|
+| affirm + negate + mirror (default) | 34 (12%) | 92.9% | 36 (88%) | 15 of 32 |
+| affirm + negate + borderline | 84 (31%) | 96.8% | 39 (95%) | 26 of 32 |
+| affirm + mirror (two passes) | 24 (9%) | 92.0% | 35 (85%) | 12 of 32 |
+
+Given his original labels, the default would have flagged 36 of the 41 labels Chris later changed: 6 sent to
+review and 30 as clear drawings whose consensus contradicted his label (and matched his revision). What the
+method cannot see is an error every pass shares: of the 17 clear drawings that disagree with the revised labels,
+8 are whole pages where the participant copied the diamond and the model read the shape as a circle attempt (a
+cropper finds no circle there, so with crops these score 0), and 9 are ovals on the circular/not-circular line
+where the model is consistently stricter or more lenient than Chris.
 
 ### Using with multiple models
 
