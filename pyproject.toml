@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "cat-cog"
 dynamic = ["version"]
-description = "Cognitive assessment and visual scoring powered by LLMs"
+description = "Score drawings from cognitive assessments, including CERAD constructional praxis, with LLM vision models"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "GPL-3.0-or-later"
@@ -28,6 +28,7 @@ dependencies = [
 ]
 
 [project.urls]
+Homepage = "https://catllm.com"
 Documentation = "https://github.com/chrissoria/cat-cog#readme"
 Issues = "https://github.com/chrissoria/cat-cog/issues"
 Source = "https://github.com/chrissoria/cat-cog"
